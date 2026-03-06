@@ -1,0 +1,435 @@
+"""
+NCBIGenomeTrain Environment
+
+A training environment with 1,000 QA pairs across 10 genome-level domains.
+Agents research questions using web search and URL fetching, then submit
+structured JSON answers about the hg38 human reference genome.
+
+Domains: reference_sequence, gc_content, gene_genomic_span, chromosome_stats,
+cytoband_mapping, intergenic_distance, exon_properties, nucleotide_composition,
+coding_noncoding_ratio, sequence_motif.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import List
+
+import httpx
+import openai
+from pydantic import BaseModel, Field
+from tavily import AsyncTavilyClient
+
+from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, tool
+from constants import NCBIGENOMETRAIN_JSONL
+
+
+# ============= Data Loading =============
+
+def load_ncbigenometrain_data() -> dict[str, list[JSONObject]]:
+    """Load all tasks from JSONL file."""
+    tasks: list[JSONObject] = []
+    if not NCBIGENOMETRAIN_JSONL.exists():
+        return {"train": tasks}
+
+    with open(NCBIGENOMETRAIN_JSONL, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            data = json.loads(line)
+            required = ["id", "question", "answer", "domain", "source_data", "grading_type"]
+            if not all(k in data for k in required):
+                continue
+            tasks.append(data)
+
+    return {"train": tasks}
+
+
+ALL_DATA = load_ncbigenometrain_data()
+
+
+# ============= Pydantic Models =============
+
+class NCBIGenomeQATaskSpec(BaseModel):
+    id: str
+    question: str
+    answer: str  # JSON string
+    domain: str
+    source_data: str
+    grading_type: str
+    tolerance: float = 0.0
+
+
+class WebSearchInput(BaseModel):
+    query: str = Field(
+        ...,
+        description="Search query to find genome information from NCBI, UCSC, or other scientific databases",
+    )
+
+
+class FetchUrlInput(BaseModel):
+    url: str = Field(
+        ...,
+        description="URL to fetch content from (e.g., NCBI, UCSC Genome Browser pages)",
+    )
+    page: int = Field(
+        default=1,
+        description="Page number for paginated content (1-indexed, each page ~10000 chars)",
+    )
+
+
+class SubmitAnswerParams(BaseModel):
+    explanation: str = Field(
+        ...,
+        description="Brief explanation of how you found the answer (2-4 sentences)",
+    )
+    answer: str = Field(
+        ...,
+        description="Your answer as a JSON object string (e.g., '{\"reference_sequence\": \"ATCG...\"}')",
+    )
+
+
+# ============= Grading =============
+
+GRADER_PROMPT = """You are evaluating an answer to a genome informatics question about the hg38 human reference genome.
+
+Question: {question}
+
+Expected answer (JSON): {expected}
+
+Submitted answer: {submitted}
+
+Grading rules:
+- For DNA sequences: case-insensitive exact match required
+- For numeric values (GC content, percentages): accept if within {tolerance} of expected
+- For integer values (counts, lengths, distances): accept exact match or within {tolerance}
+- For string values (cytobands, chromosome names): exact match required (case-insensitive)
+- If the submitted answer is in a different format but contains the same information, accept it
+
+Evaluate the answer and respond with a JSON object:
+{{"result": "correct" or "incorrect" or "unsure", "explanation": "brief reasoning"}}
+"""
+
+
+def _normalize_value(val: str | int | float) -> str:
+    """Normalize a value for comparison."""
+    s = str(val).strip().strip('"').strip("'")
+    # Remove commas from numbers
+    s = s.replace(",", "")
+    return s.lower()
+
+
+def _grade_sequence_match(expected: dict, submitted: dict) -> dict:
+    """Grade DNA sequence answers with case-insensitive match."""
+    for key, exp_val in expected.items():
+        sub_val = submitted.get(key, "")
+        if not sub_val:
+            # Try case-insensitive key match
+            for sk, sv in submitted.items():
+                if sk.lower() == key.lower():
+                    sub_val = sv
+                    break
+        if not sub_val:
+            return {"is_correct": False, "grading_response": f"Missing field: {key}"}
+
+        exp_seq = str(exp_val).upper().strip()
+        sub_seq = str(sub_val).upper().strip()
+        if exp_seq != sub_seq:
+            return {
+                "is_correct": False,
+                "grading_response": f"Sequence mismatch for {key}: expected {len(exp_seq)} bp, got {len(sub_seq)} bp",
+            }
+    return {"is_correct": True, "grading_response": "Sequence match correct"}
+
+
+def _grade_exact_match(expected: dict, submitted: dict) -> dict:
+    """Grade with exact string/numeric matching."""
+    total = len(expected)
+    correct = 0
+    details = []
+
+    for key, exp_val in expected.items():
+        sub_val = submitted.get(key, "")
+        if not sub_val:
+            for sk, sv in submitted.items():
+                if sk.lower() == key.lower():
+                    sub_val = sv
+                    break
+
+        exp_norm = _normalize_value(exp_val)
+        sub_norm = _normalize_value(sub_val)
+
+        if exp_norm == sub_norm:
+            correct += 1
+        else:
+            # Try numeric comparison
+            try:
+                if float(exp_norm) == float(sub_norm):
+                    correct += 1
+                else:
+                    details.append(f"{key}: expected '{exp_val}', got '{sub_val}'")
+            except (ValueError, TypeError):
+                details.append(f"{key}: expected '{exp_val}', got '{sub_val}'")
+
+    is_correct = correct == total
+    return {
+        "is_correct": is_correct,
+        "grading_response": f"{correct}/{total} fields correct. " + "; ".join(details) if details else f"{correct}/{total} fields correct",
+    }
+
+
+def _grade_numeric_tolerance(expected: dict, submitted: dict, tolerance: float) -> dict:
+    """Grade with numeric tolerance."""
+    total = len(expected)
+    correct = 0
+    details = []
+
+    for key, exp_val in expected.items():
+        sub_val = submitted.get(key, "")
+        if not sub_val:
+            for sk, sv in submitted.items():
+                if sk.lower() == key.lower():
+                    sub_val = sv
+                    break
+
+        try:
+            exp_num = float(_normalize_value(exp_val))
+            sub_num = float(_normalize_value(sub_val))
+            if abs(exp_num - sub_num) <= tolerance:
+                correct += 1
+            else:
+                details.append(f"{key}: expected {exp_num}, got {sub_num} (tolerance {tolerance})")
+        except (ValueError, TypeError):
+            # Fall back to exact match
+            if _normalize_value(exp_val) == _normalize_value(sub_val):
+                correct += 1
+            else:
+                details.append(f"{key}: expected '{exp_val}', got '{sub_val}'")
+
+    is_correct = correct == total
+    return {
+        "is_correct": is_correct,
+        "grading_response": f"{correct}/{total} fields correct. " + "; ".join(details) if details else f"{correct}/{total} fields correct",
+    }
+
+
+# ============= Environment =============
+
+class NCBIGenomeTrain(Environment):
+    """hg38 genome-level QA environment with web search tools."""
+
+    def __init__(self, task_spec: JSONObject, secrets: dict[str, str] = {}) -> None:
+        super().__init__(task_spec)
+        self.config = NCBIGenomeQATaskSpec.model_validate(task_spec)
+
+        openai_api_key = secrets.get("openai_api_key")
+        if not openai_api_key:
+            raise ValueError("OpenAI API key must be provided via secrets['openai_api_key']")
+
+        tavily_api_key = secrets.get("tavily_api_key")
+        if not tavily_api_key:
+            raise ValueError("Tavily API key must be provided via secrets['tavily_api_key']")
+
+        self.openai_client = openai.AsyncClient(api_key=openai_api_key)
+        self.tavily_client = AsyncTavilyClient(api_key=tavily_api_key)
+
+    @classmethod
+    def list_splits(cls) -> list[str]:
+        return ["train"]
+
+    @classmethod
+    def list_tasks(cls, split: str) -> list[JSONObject]:
+        return ALL_DATA.get(split, [])
+
+    async def get_prompt(self) -> List[TextBlock]:
+        prompt_text = (
+            f"{self.config.question}\n\n"
+            f"Use the available tools to research this question about the hg38 human reference genome. "
+            f"You can search the web, fetch URLs from NCBI or UCSC Genome Browser, and submit your answer. "
+            f"Your answer must be a JSON object. Use the submit_answer tool to provide your final answer."
+        )
+        return [TextBlock(text=prompt_text)]
+
+    async def _llm_grade(self, submitted_answer: str) -> dict:
+        """Fallback LLM-based grading."""
+        prompt = GRADER_PROMPT.format(
+            question=self.config.question,
+            expected=self.config.answer,
+            submitted=submitted_answer,
+            tolerance=self.config.tolerance,
+        )
+        try:
+            response = await self.openai_client.chat.completions.create(
+                model="gpt-5-mini",
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+            )
+            result_text = response.choices[0].message.content or ""
+            result = json.loads(result_text)
+            verdict = result.get("result", "incorrect")
+            return {
+                "is_correct": verdict == "correct",
+                "grading_response": result_text,
+            }
+        except Exception as e:
+            return {
+                "is_correct": False,
+                "grading_response": f"Grading error: {e}",
+            }
+
+    async def _grade_answer(self, submitted_answer: str) -> dict:
+        """Grade a submitted answer using programmatic checks with LLM fallback."""
+        try:
+            expected = json.loads(self.config.answer)
+        except json.JSONDecodeError:
+            return await self._llm_grade(submitted_answer)
+
+        # Try to parse submitted answer as JSON
+        submitted = None
+        try:
+            submitted = json.loads(submitted_answer)
+        except json.JSONDecodeError:
+            # Try to extract JSON from the string
+            json_match = re.search(r'\{[^{}]+\}', submitted_answer)
+            if json_match:
+                try:
+                    submitted = json.loads(json_match.group())
+                except json.JSONDecodeError:
+                    pass
+
+        if submitted is None:
+            return await self._llm_grade(submitted_answer)
+
+        if not isinstance(submitted, dict):
+            return await self._llm_grade(submitted_answer)
+
+        grading_type = self.config.grading_type
+
+        if grading_type == "sequence_match":
+            return _grade_sequence_match(expected, submitted)
+        elif grading_type == "exact_match":
+            return _grade_exact_match(expected, submitted)
+        elif grading_type == "numeric_tolerance":
+            return _grade_numeric_tolerance(expected, submitted, self.config.tolerance)
+        else:
+            return await self._llm_grade(submitted_answer)
+
+    # ============= Tools =============
+
+    @tool
+    async def web_search(self, params: WebSearchInput) -> ToolOutput:
+        """Search the web for genome information from NCBI, UCSC, or other databases."""
+        try:
+            results = await self.tavily_client.search(
+                query=params.query,
+                search_depth="basic",
+                max_results=5,
+            )
+            formatted = []
+            for r in results.get("results", []):
+                formatted.append(
+                    f"Title: {r.get('title', '')}\n"
+                    f"URL: {r.get('url', '')}\n"
+                    f"Snippet: {r.get('content', '')}\n"
+                )
+            result_text = "\n---\n".join(formatted) if formatted else "No results found."
+        except Exception as e:
+            result_text = f"Search error: {e}"
+
+        return ToolOutput(
+            metadata={"query": params.query},
+            blocks=[TextBlock(text=result_text)],
+            reward=0.0,
+            finished=False,
+        )
+
+    async def _direct_fetch(self, url: str) -> str | None:
+        """Fetch URL content directly via HTTP as a fallback for API endpoints."""
+        try:
+            async with httpx.AsyncClient(follow_redirects=True) as client:
+                resp = await client.get(url, timeout=30)
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "")
+                if "json" in content_type:
+                    return json.dumps(resp.json(), indent=2)
+                text = resp.text
+                if text and len(text.strip()) > 0:
+                    return text
+                return None
+        except Exception:
+            return None
+
+    @tool
+    async def fetch_url(self, params: FetchUrlInput) -> ToolOutput:
+        """Fetch content from a URL (e.g., NCBI, UCSC Genome Browser pages, or REST API endpoints)."""
+        content = None
+
+        # Try Tavily extract first (good for HTML pages)
+        try:
+            result = await self.tavily_client.extract(urls=[params.url])
+            raw_results = result.get("results", [])
+            if raw_results:
+                content = raw_results[0].get("raw_content", "") or raw_results[0].get("content", "")
+                if not content or len(content.strip()) < 10:
+                    content = None
+        except Exception:
+            pass
+
+        # Fall back to direct HTTP fetch (handles JSON APIs, raw text endpoints)
+        if not content:
+            content = await self._direct_fetch(params.url)
+
+        if not content:
+            return ToolOutput(
+                metadata={"url": params.url, "error": "No content extracted"},
+                blocks=[TextBlock(text="Could not extract content from this URL.")],
+                reward=0.0,
+                finished=False,
+            )
+
+        # Paginate content
+        page_size = 10000
+        total_pages = max(1, (len(content) + page_size - 1) // page_size)
+        page = max(1, min(params.page, total_pages))
+        start = (page - 1) * page_size
+        page_content = content[start:start + page_size]
+
+        return ToolOutput(
+            metadata={
+                "url": params.url,
+                "page": page,
+                "total_pages": total_pages,
+                "content_length": len(content),
+            },
+            blocks=[TextBlock(text=f"Page {page}/{total_pages}:\n\n{page_content}")],
+            reward=0.0,
+            finished=False,
+        )
+
+    @tool
+    async def submit_answer(self, params: SubmitAnswerParams) -> ToolOutput:
+        """Submit your final answer as a JSON object."""
+        grading_result = await self._grade_answer(params.answer)
+        is_correct = grading_result.get("is_correct", False)
+        reward = 1.0 if is_correct else 0.0
+
+        result_text = f"Answer {'correct' if is_correct else 'incorrect'}. Reward: {reward}"
+
+        return ToolOutput(
+            metadata={
+                "task_id": self.config.id,
+                "is_correct": is_correct,
+                "grading_response": grading_result.get("grading_response", ""),
+                "submitted_answer": params.answer,
+                "submitted_explanation": params.explanation,
+                "correct_answer": self.config.answer,
+                "question": self.config.question,
+                "domain": self.config.domain,
+                "grading_type": self.config.grading_type,
+            },
+            blocks=[TextBlock(text=result_text)],
+            reward=reward,
+            finished=True,
+        )
