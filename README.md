@@ -4,7 +4,7 @@
 
 ## Description
 
-NCBIGenomeTrain is a training environment for genome-level question answering about the [hg38 human reference genome](https://www.ncbi.nlm.nih.gov/assembly/GCF_000001405.26/). Each question requires retrieving or computing verifiable facts from the GRCh38/hg38 assembly, such as reference DNA sequences at specific coordinates, GC content of genes, chromosome sizes, cytoband mappings, and restriction enzyme site counts. Answers are structured JSON objects, and questions are designed to require querying NCBI or UCSC Genome Browser databases via web search.
+NCBIGenomeTrain is a ORS training environment for genome-level question answering about the [hg38 human reference genome](https://www.ncbi.nlm.nih.gov/assembly/GCF_000001405.26/). Each question requires retrieving or computing verifiable facts from the GRCh38/hg38 assembly, such as reference DNA sequences at specific coordinates, GC content of genes, chromosome sizes, cytoband mappings, and restriction enzyme site counts. Answers are structured JSON objects, and questions are designed to require querying NCBI or UCSC Genome Browser databases via web search.
 
 This environment complements [RefSeqTrain](https://openreward.ai/GeneralReasoning/RefSeqTrain), which focuses on gene/transcript/protein metadata, by instead focusing on genome-level coordinate-based queries and sequence computations.
 
