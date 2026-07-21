@@ -21,7 +21,7 @@ import openai
 from pydantic import BaseModel, Field
 from tavily import AsyncTavilyClient
 
-from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, tool
+from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, terminal, tool
 from constants import NCBIGENOMETRAIN_JSONL
 
 
@@ -81,13 +81,11 @@ class FetchUrlInput(BaseModel):
 
 
 class SubmitAnswerParams(BaseModel):
-    explanation: str = Field(
-        ...,
-        description="Brief explanation of how you found the answer (2-4 sentences)",
-    )
+    # A terminal tool takes at most one field — the assistant's final message,
+    # which carries both the answer and whatever reasoning it chose to show.
     answer: str = Field(
         ...,
-        description="Your answer as a JSON object string (e.g., '{\"reference_sequence\": \"ATCG...\"}')",
+        description="The assistant's final message, containing the answer as a JSON object",
     )
 
 
@@ -248,7 +246,8 @@ class NCBIGenomeTrain(Environment):
             f"{self.config.question}\n\n"
             f"Use the available tools to research this question about the hg38 human reference genome. "
             f"You can search the web, fetch URLs from NCBI or UCSC Genome Browser, and submit your answer. "
-            f"Your answer must be a JSON object. Use the submit_answer tool to provide your final answer."
+            f"Your answer must be a JSON object. When you have it, reply with an ordinary "
+            f"message (no tool call) containing that JSON object — that message is graded."
         )
         return [TextBlock(text=prompt_text)]
 
@@ -408,9 +407,16 @@ class NCBIGenomeTrain(Environment):
             finished=False,
         )
 
+    @terminal
     @tool
     async def submit_answer(self, params: SubmitAnswerParams) -> ToolOutput:
-        """Submit your final answer as a JSON object."""
+        """Grade the assistant's final message against the expected answer.
+
+        Terminal tool: hidden from the agent, which researches with web_search /
+        fetch_url and then writes its answer as an ordinary message. The harness
+        routes that text here; _grade_answer parses it as JSON, falling back to
+        extracting an embedded JSON object and then to LLM grading.
+        """
         grading_result = await self._grade_answer(params.answer)
         is_correct = grading_result.get("is_correct", False)
         reward = 1.0 if is_correct else 0.0
@@ -423,7 +429,6 @@ class NCBIGenomeTrain(Environment):
                 "is_correct": is_correct,
                 "grading_response": grading_result.get("grading_response", ""),
                 "submitted_answer": params.answer,
-                "submitted_explanation": params.explanation,
                 "correct_answer": self.config.answer,
                 "question": self.config.question,
                 "domain": self.config.domain,

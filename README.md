@@ -45,7 +45,7 @@ Each task provides a question about the hg38 genome. Answers are JSON objects (e
 
 ## Reward Structure
 
-Reward is sparse and binary, emitted only when the agent calls `submit_answer` (which ends the episode). The `web_search` and `fetch_url` tools always return reward 0.0 and do not end the episode.
+Reward is sparse and binary, emitted when the agent replies with an ordinary message (no tool call), which ends the episode. The `web_search` and `fetch_url` tools always return reward 0.0 and do not end the episode.
 
 On submission, the agent's answer is evaluated using programmatic grading tailored to the question domain:
 
@@ -68,7 +68,10 @@ Data consists of a single JSONL file containing 1,000 QA pairs derived from the 
 |------|-------------|
 | `web_search` | Search the web using Tavily API. Returns up to 5 results with titles, URLs, and snippets. |
 | `fetch_url` | Fetch full text content from a URL. Supports pagination for long documents. |
-| `submit_answer` | Submit a final JSON answer with explanation for grading. Ends the episode. |
+
+Grading runs through a hidden `@terminal` tool rather than a tool the agent can
+call: replying with a plain message ends the rollout, and the JSON object in
+that message is graded.
 
 Note that the `fetch_url` and `web_search` tools require Tavily, but are optional. If you want to use a different provider for search you can exclude these tools and use external tools instead.
 
