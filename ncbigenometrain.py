@@ -252,31 +252,29 @@ class NCBIGenomeTrain(Environment):
         return [TextBlock(text=prompt_text)]
 
     async def _llm_grade(self, submitted_answer: str) -> dict:
-        """Fallback LLM-based grading."""
+        """Fallback LLM-based grading.
+
+        Grading failures propagate: returning is_correct=False scored a rate limit or
+        unparseable grader reply as a wrong answer instead of letting the platform retry.
+        """
         prompt = GRADER_PROMPT.format(
             question=self.config.question,
             expected=self.config.answer,
             submitted=submitted_answer,
             tolerance=self.config.tolerance,
         )
-        try:
-            response = await self.openai_client.chat.completions.create(
-                model="gpt-5-mini",
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-            )
-            result_text = response.choices[0].message.content or ""
-            result = json.loads(result_text)
-            verdict = result.get("result", "incorrect")
-            return {
-                "is_correct": verdict == "correct",
-                "grading_response": result_text,
-            }
-        except Exception as e:
-            return {
-                "is_correct": False,
-                "grading_response": f"Grading error: {e}",
-            }
+        response = await self.openai_client.chat.completions.create(
+            model="gpt-5-mini",
+            messages=[{"role": "user", "content": prompt}],
+            response_format={"type": "json_object"},
+        )
+        result_text = response.choices[0].message.content or ""
+        result = json.loads(result_text)
+        verdict = result.get("result", "incorrect")
+        return {
+            "is_correct": verdict == "correct",
+            "grading_response": result_text,
+        }
 
     async def _grade_answer(self, submitted_answer: str) -> dict:
         """Grade a submitted answer using programmatic checks with LLM fallback."""
