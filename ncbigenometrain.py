@@ -65,6 +65,27 @@ def _http_status_hint(status: int) -> str:
     return f"HTTP {status}"
 
 
+def _search_failure_reason(exc: Exception) -> str:
+    """Describe a web_search failure by likely cause, so a retry decision is possible."""
+    name = type(exc).__name__
+    text = str(exc).lower()
+    if "401" in text or "unauthorized" in text or "invalid api key" in text:
+        return (
+            f"the search backend rejected our credentials ({name}); this is an environment "
+            f"configuration problem, not something a different query will fix"
+        )
+    if "429" in text or "rate limit" in text or "quota" in text:
+        return (
+            f"the search backend is rate-limiting or out of quota ({name}); slow down, or use "
+            f"fetch_url against a known endpoint instead of searching"
+        )
+    if "timeout" in text or "timed out" in text:
+        return f"the search backend timed out ({name}); retrying may help"
+    if "connect" in text or "dns" in text or "network" in text:
+        return f"the search backend was unreachable ({name}: {exc})"
+    return f"{name}: {exc}"
+
+
 def _fetch_failure_message(url: str, tavily_error: str | None, direct_error: str | None) -> str:
     """Build a message naming what each fetch path did, so causes stay distinguishable."""
     lines = [f"Could not extract content from {url}"]
@@ -379,12 +400,18 @@ class NCBIGenomeTrain(Environment):
                     f"URL: {r.get('url', '')}\n"
                     f"Snippet: {r.get('content', '')}\n"
                 )
-            result_text = "\n---\n".join(formatted) if formatted else "No results found."
-        except Exception as e:
-            result_text = f"Search error: {e}"
+            result_text = (
+                "\n---\n".join(formatted) if formatted
+                else "No results found. The search ran successfully but matched nothing — "
+                     "try different terms rather than retrying this query."
+            )
+            search_error = None
+        except Exception as e:  # noqa: BLE001 - reported to the agent, not swallowed
+            search_error = _search_failure_reason(e)
+            result_text = f"Search failed: {search_error}"
 
         return ToolOutput(
-            metadata={"query": params.query},
+            metadata={"query": params.query, "search_error": search_error},
             blocks=[TextBlock(text=result_text)],
             reward=0.0,
             finished=False,
@@ -424,6 +451,15 @@ class NCBIGenomeTrain(Environment):
             return None, "the request timed out after 30s; the endpoint may be slow or unreachable"
         except httpx.TooManyRedirects:
             return None, "the request exceeded the redirect limit"
+        # Catches both an unsupported scheme (ftp://) and a URL with no scheme at all
+        # ("notaurl"), which httpx also reports here rather than as InvalidURL.
+        except httpx.UnsupportedProtocol:
+            return None, (
+                "the URL has a missing or unsupported scheme — it must start with http:// or "
+                "https://, and this tool cannot fetch ftp:// or other protocols"
+            )
+        except httpx.InvalidURL as e:
+            return None, f"the URL is malformed and could not be parsed ({e})"
         except httpx.RequestError as e:
             return None, f"the request failed before a response arrived ({type(e).__name__}: {e})"
         except Exception as e:  # noqa: BLE001 - last resort, still names the cause
@@ -474,14 +510,25 @@ class NCBIGenomeTrain(Environment):
         start = (page - 1) * page_size
         page_content = content[start:start + page_size]
 
+        # Say so when the requested page was out of range, rather than silently
+        # serving a different page than the one asked for.
+        header = f"Page {page}/{total_pages}:"
+        if page != params.page:
+            header = (
+                f"Page {page}/{total_pages} (you asked for page {params.page}, which is out of "
+                f"range — this URL has {total_pages} page(s)):"
+            )
+
         return ToolOutput(
             metadata={
                 "url": params.url,
                 "page": page,
+                "requested_page": params.page,
+                "page_clamped": page != params.page,
                 "total_pages": total_pages,
                 "content_length": len(content),
             },
-            blocks=[TextBlock(text=f"Page {page}/{total_pages}:\n\n{page_content}")],
+            blocks=[TextBlock(text=f"{header}\n\n{page_content}")],
             reward=0.0,
             finished=False,
         )
