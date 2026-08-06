@@ -42,7 +42,7 @@ Each task provides a question about the hg38 genome. Answers are JSON objects (e
 
 ### Domains not in the corpus
 
-`gene_genomic_span`, `exon_properties` and `intergenic_distance` are **excluded**. In each, the answer is the difference between two coordinates, and the question frequently stated both of them — so the task was answerable by arithmetic on the prompt, with no genome lookup. This affected 131 of the original 1,000 tasks (70 of `gene_genomic_span`, 41 of `exon_properties`, 20 of `intergenic_distance`). All three domains were removed rather than filtered, because the generator can reintroduce the leak on any regeneration.
+`gene_genomic_span`, `exon_properties` and `intergenic_distance` are **excluded** due to trivial answers existing for a significant part of the questions in those domains.
 
 ## Reward Structure
 
