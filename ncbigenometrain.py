@@ -24,6 +24,55 @@ from openreward.environments import Environment, JSONObject, TextBlock, ToolOutp
 from constants import NCBIGENOMETRAIN_JSONL
 
 
+# ============= Fetch diagnostics =============
+
+# Content types with no useful text form, so fetch_url can say so instead of "no content".
+_BINARY_CONTENT_HINTS = (
+    "application/octet-stream",
+    "application/x-bigwig",
+    "application/x-bam",
+    "application/gzip",
+    "application/x-gzip",
+    "application/zip",
+    "application/x-2bit",
+    "image/",
+    "audio/",
+    "video/",
+)
+
+
+def _is_binary_content_type(content_type: str) -> bool:
+    """True when the content type names a format with no readable text form."""
+    ct = content_type.lower()
+    return any(hint in ct for hint in _BINARY_CONTENT_HINTS)
+
+
+def _http_status_hint(status: int) -> str:
+    """Describe an HTTP status in terms of what the agent should do next."""
+    hints = {
+        403: "HTTP 403 Forbidden — the endpoint refused the request, often a bot check "
+             "or a browser-only page; try the site's REST/API endpoint instead",
+        404: "HTTP 404 Not Found — check the accession, coordinates or path in the URL",
+        429: "HTTP 429 Too Many Requests — this endpoint is rate-limiting; slow down or "
+             "use a different data source",
+        400: "HTTP 400 Bad Request — the endpoint rejected the query parameters",
+        414: "HTTP 414 URI Too Long — the requested region is probably too large for this endpoint",
+    }
+    if status in hints:
+        return hints[status]
+    if 500 <= status < 600:
+        return f"HTTP {status} — a server-side error at the endpoint, so retrying may help"
+    return f"HTTP {status}"
+
+
+def _fetch_failure_message(url: str, tavily_error: str | None, direct_error: str | None) -> str:
+    """Build a message naming what each fetch path did, so causes stay distinguishable."""
+    lines = [f"Could not extract content from {url}"]
+    lines.append(f"  - Tavily extract: {tavily_error or 'no content returned'}")
+    lines.append(f"  - Direct HTTP fetch: {direct_error or 'no content returned'}")
+    return "\n".join(lines)
+
+
 # ============= Data Loading =============
 
 def load_ncbigenometrain_data() -> dict[str, list[JSONObject]]:
@@ -341,26 +390,51 @@ class NCBIGenomeTrain(Environment):
             finished=False,
         )
 
-    async def _direct_fetch(self, url: str) -> str | None:
-        """Fetch URL content directly via HTTP as a fallback for API endpoints."""
+    async def _direct_fetch(self, url: str) -> tuple[str | None, str | None]:
+        """Fetch a URL over HTTP, returning (content, failure_reason) with exactly one set."""
         try:
             async with httpx.AsyncClient(follow_redirects=True) as client:
                 resp = await client.get(url, timeout=30)
                 resp.raise_for_status()
                 content_type = resp.headers.get("content-type", "")
                 if "json" in content_type:
-                    return json.dumps(resp.json(), indent=2)
+                    try:
+                        return json.dumps(resp.json(), indent=2), None
+                    except ValueError as e:
+                        return None, (
+                            f"server sent content-type {content_type!r} but the body is not "
+                            f"valid JSON ({e}); the endpoint may be returning an error page"
+                        )
+                if _is_binary_content_type(content_type):
+                    return None, (
+                        f"the response is binary (content-type {content_type!r}), so it has no "
+                        f"text form this tool can return — binary formats such as bigWig/BAM/2bit "
+                        f"cannot be read this way, so use an endpoint that serves text or JSON"
+                    )
                 text = resp.text
                 if text and len(text.strip()) > 0:
-                    return text
-                return None
-        except Exception:
-            return None
+                    return text, None
+                return None, (
+                    f"the server returned HTTP {resp.status_code} with an empty body "
+                    f"(content-type {content_type!r})"
+                )
+        except httpx.HTTPStatusError as e:
+            return None, f"the server returned {_http_status_hint(e.response.status_code)}"
+        except httpx.TimeoutException:
+            return None, "the request timed out after 30s; the endpoint may be slow or unreachable"
+        except httpx.TooManyRedirects:
+            return None, "the request exceeded the redirect limit"
+        except httpx.RequestError as e:
+            return None, f"the request failed before a response arrived ({type(e).__name__}: {e})"
+        except Exception as e:  # noqa: BLE001 - last resort, still names the cause
+            return None, f"unexpected {type(e).__name__}: {e}"
 
     @tool
     async def fetch_url(self, params: FetchUrlInput) -> ToolOutput:
         """Fetch content from a URL (e.g., NCBI, UCSC Genome Browser pages, or REST API endpoints)."""
         content = None
+        tavily_error: str | None = None
+        direct_error: str | None = None
 
         # Try Tavily extract first (good for HTML pages)
         try:
@@ -370,17 +444,25 @@ class NCBIGenomeTrain(Environment):
                 content = raw_results[0].get("raw_content", "") or raw_results[0].get("content", "")
                 if not content or len(content.strip()) < 10:
                     content = None
-        except Exception:
-            pass
+                    tavily_error = "extracted fewer than 10 characters of text"
+            else:
+                tavily_error = "returned no results for this URL"
+        except Exception as e:  # noqa: BLE001 - reported to the agent, not swallowed
+            tavily_error = f"{type(e).__name__}: {e}"
 
         # Fall back to direct HTTP fetch (handles JSON APIs, raw text endpoints)
         if not content:
-            content = await self._direct_fetch(params.url)
+            content, direct_error = await self._direct_fetch(params.url)
 
         if not content:
             return ToolOutput(
-                metadata={"url": params.url, "error": "No content extracted"},
-                blocks=[TextBlock(text="Could not extract content from this URL.")],
+                metadata={
+                    "url": params.url,
+                    "error": "No content extracted",
+                    "tavily_error": tavily_error,
+                    "direct_fetch_error": direct_error,
+                },
+                blocks=[TextBlock(text=_fetch_failure_message(params.url, tavily_error, direct_error))],
                 reward=0.0,
                 finished=False,
             )
