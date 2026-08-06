@@ -26,22 +26,23 @@ Agents are given a standard environment with no sandbox or file system access.
 
 ## Tasks
 
-There is one split: **train** with 1,000 tasks spanning 10 genome-level domains:
+There is one split: **train** with 700 tasks spanning 7 genome-level domains:
 
 | Domain | Count | Description |
 |--------|-------|-------------|
 | `reference_sequence` | 100 | Direct DNA sequence retrieval from hg38 coordinates |
 | `gc_content` | 100 | GC content of genes or genomic regions |
-| `gene_genomic_span` | 100 | Total genomic span (bp) of genes in hg38 |
 | `chromosome_stats` | 100 | Chromosome lengths, size comparisons, rankings |
 | `cytoband_mapping` | 100 | Map genomic positions to cytobands and vice versa |
-| `intergenic_distance` | 100 | Distance between neighboring genes |
-| `exon_properties` | 100 | Exon counts and individual exon lengths |
 | `nucleotide_composition` | 100 | A/T/G/C counts in specific genomic regions |
 | `coding_noncoding_ratio` | 100 | Intronic percentage of gene spans |
 | `sequence_motif` | 100 | Restriction enzyme site counts in genomic regions |
 
 Each task provides a question about the hg38 genome. Answers are JSON objects (e.g., `{"reference_sequence": "ATCG..."}`, `{"gc_content": "0.61"}`, `{"motif_count": "15"}`). The agent must find the answer through web search and database queries.
+
+### Domains not in the corpus
+
+`gene_genomic_span`, `exon_properties` and `intergenic_distance` are **excluded**. In each, the answer is the difference between two coordinates, and the question frequently stated both of them — so the task was answerable by arithmetic on the prompt, with no genome lookup. This affected 131 of the original 1,000 tasks (70 of `gene_genomic_span`, 41 of `exon_properties`, 20 of `intergenic_distance`). All three domains were removed rather than filtered, because the generator can reintroduce the leak on any regeneration.
 
 ## Reward Structure
 

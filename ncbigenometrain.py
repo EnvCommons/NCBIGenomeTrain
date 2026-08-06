@@ -1,13 +1,12 @@
 """
 NCBIGenomeTrain Environment
 
-A training environment with 1,000 QA pairs across 10 genome-level domains.
+A training environment with 700 QA pairs across 7 genome-level domains.
 Agents research questions using web search and URL fetching, then submit
 structured JSON answers about the hg38 human reference genome.
 
-Domains: reference_sequence, gc_content, gene_genomic_span, chromosome_stats,
-cytoband_mapping, intergenic_distance, exon_properties, nucleotide_composition,
-coding_noncoding_ratio, sequence_motif.
+Domains: reference_sequence, gc_content, chromosome_stats, cytoband_mapping,
+nucleotide_composition, coding_noncoding_ratio, sequence_motif.
 """
 
 from __future__ import annotations
