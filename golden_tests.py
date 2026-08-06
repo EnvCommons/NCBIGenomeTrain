@@ -86,9 +86,8 @@ async def test_golden_answers_per_domain(secrets, all_tasks):
         domains_tested.add(domain)
 
     expected_domains = {
-        "reference_sequence", "gc_content", "gene_genomic_span",
-        "chromosome_stats", "cytoband_mapping", "intergenic_distance",
-        "exon_properties", "nucleotide_composition", "coding_noncoding_ratio",
+        "reference_sequence", "gc_content", "chromosome_stats",
+        "cytoband_mapping", "nucleotide_composition", "coding_noncoding_ratio",
         "sequence_motif",
     }
     assert domains_tested == expected_domains, (
@@ -391,8 +390,8 @@ async def test_fetch_url_ucsc_chromosome_list(secrets, all_tasks):
 # ============= Test: Task metadata =============
 
 def test_task_count(all_tasks):
-    """Verify 1000 total tasks."""
-    assert len(all_tasks) == 1000
+    """Verify 700 total tasks."""
+    assert len(all_tasks) == 700
 
 
 def test_domain_distribution(all_tasks):
@@ -424,11 +423,8 @@ def test_grading_types_match_domains(all_tasks):
     expected_grading = {
         "reference_sequence": "sequence_match",
         "gc_content": "numeric_tolerance",
-        "gene_genomic_span": "numeric_tolerance",
         "chromosome_stats": "exact_match",
         "cytoband_mapping": "exact_match",
-        "intergenic_distance": "numeric_tolerance",
-        "exon_properties": "exact_match",
         "nucleotide_composition": "exact_match",
         "coding_noncoding_ratio": "numeric_tolerance",
         "sequence_motif": "exact_match",
@@ -446,11 +442,8 @@ def test_tolerances_match_domains(all_tasks):
     expected_tolerances = {
         "reference_sequence": 0.0,
         "gc_content": 0.02,
-        "gene_genomic_span": 100.0,
         "chromosome_stats": 0.0,
         "cytoband_mapping": 0.0,
-        "intergenic_distance": 100.0,
-        "exon_properties": 0.0,
         "nucleotide_composition": 0.0,
         "coding_noncoding_ratio": 1.0,
         "sequence_motif": 0.0,

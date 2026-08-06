@@ -44,11 +44,8 @@ RATE_LIMIT_DELAY = 0.35
 DOMAINS = [
     "reference_sequence",
     "gc_content",
-    "gene_genomic_span",
     "chromosome_stats",
     "cytoband_mapping",
-    "intergenic_distance",
-    "exon_properties",
     "nucleotide_composition",
     "coding_noncoding_ratio",
     "sequence_motif",
@@ -765,65 +762,6 @@ async def generate_gc_content_tasks(
     return pairs
 
 
-async def generate_gene_span_tasks(
-    http_client: httpx.AsyncClient,
-    oai_client: AsyncOpenAI,
-    genes: list[dict],
-    reference_examples: str,
-    existing_questions: set[str],
-    target: int = 100,
-) -> list[QAPair]:
-    """Generate gene_genomic_span domain tasks."""
-    print(f"\n{'='*60}")
-    print("Generating gene_genomic_span tasks")
-    print(f"{'='*60}")
-
-    pairs = []
-    used_genes: set[str] = set()
-
-    for g in genes:
-        if len(pairs) >= target:
-            break
-        if g["symbol"] in used_genes:
-            continue
-
-        ucsc_data = g.get("_ucsc")
-        if not ucsc_data:
-            ucsc_data = await fetch_gene_ucsc_data(http_client, g["symbol"], g["chromosome"], g.get("ncbi_start"), g.get("ncbi_end"))
-        if not ucsc_data:
-            continue
-
-        span = ucsc_data["txEnd"] - ucsc_data["txStart"]
-        if span < 100:
-            continue
-
-        used_genes.add(g["symbol"])
-        answer = json.dumps({"gene_span_bp": str(span)})
-        source_data = f"{g['symbol']}:{ucsc_data['chrom']}:{ucsc_data['txStart']}-{ucsc_data['txEnd']}:{ucsc_data['name']}"
-
-        fact = f"The canonical transcript {ucsc_data['name']} of gene {g['symbol']} spans from {ucsc_data['txStart']} to {ucsc_data['txEnd']} on {ucsc_data['chrom']} in hg38, a total of {span} bp."
-
-        question = await generate_question_text(
-            oai_client, "gene_genomic_span", fact, answer, reference_examples
-        )
-        if not question or question in existing_questions:
-            continue
-
-        existing_questions.add(question)
-        pairs.append(QAPair(
-            question=question,
-            answer=answer,
-            domain="gene_genomic_span",
-            source_data=source_data,
-            grading_type="numeric_tolerance",
-            tolerance=100,
-        ))
-        print(f"  [{len(pairs)}/{target}] {g['symbol']}: {span} bp")
-        await asyncio.sleep(0.3)
-
-    return pairs
-
-
 async def generate_chromosome_stats_tasks(
     http_client: httpx.AsyncClient,
     oai_client: AsyncOpenAI,
@@ -1057,218 +995,6 @@ async def generate_cytoband_tasks(
             source_data=source_data, grading_type="exact_match",
         ))
         print(f"  [{len(pairs)}/{target}] {full_band} → {band_start}-{band_end}")
-        await asyncio.sleep(0.3)
-
-    return pairs
-
-
-async def generate_intergenic_distance_tasks(
-    http_client: httpx.AsyncClient,
-    oai_client: AsyncOpenAI,
-    genes: list[dict],
-    reference_examples: str,
-    existing_questions: set[str],
-    target: int = 100,
-) -> list[QAPair]:
-    """Generate intergenic_distance domain tasks.
-
-    Strategy 1: Use pre-validated genes grouped by chromosome.
-    Strategy 2 (fallback): Fetch all genes in random 2Mb windows from UCSC to
-    find adjacent non-overlapping gene pairs directly.
-    """
-    print(f"\n{'='*60}")
-    print("Generating intergenic_distance tasks")
-    print(f"{'='*60}")
-
-    pairs = []
-    used_gene_pairs: set[str] = set()
-
-    # ---- Strategy 1: Use pre-validated genes ----
-    genes_by_chrom: dict[str, list[dict]] = {}
-    for g in genes:
-        ucsc = g.get("_ucsc")
-        if not ucsc:
-            continue
-        chrom = g["chromosome"]
-        if chrom not in genes_by_chrom:
-            genes_by_chrom[chrom] = []
-        genes_by_chrom[chrom].append({**g, **ucsc})
-
-    for chrom, chrom_genes in genes_by_chrom.items():
-        if len(pairs) >= target:
-            break
-        if len(chrom_genes) < 2:
-            continue
-
-        chrom_genes.sort(key=lambda x: x["txStart"])
-        for i in range(len(chrom_genes) - 1):
-            if len(pairs) >= target:
-                break
-            g1 = chrom_genes[i]
-            g2 = chrom_genes[i + 1]
-            pair_key = f"{g1['symbol']}:{g2['symbol']}"
-            if pair_key in used_gene_pairs:
-                continue
-            distance = g2["txStart"] - g1["txEnd"]
-            if distance <= 0:
-                continue
-
-            used_gene_pairs.add(pair_key)
-            answer = json.dumps({"intergenic_distance_bp": str(distance)})
-            source_data = f"{g1['symbol']}:{chrom}:{g1['txEnd']},{g2['symbol']}:{chrom}:{g2['txStart']}"
-            fact = f"On {chrom} in hg38, {g1['symbol']} ends at {g1['txEnd']} and {g2['symbol']} starts at {g2['txStart']}. The intergenic distance is {distance} bp."
-
-            question = await generate_question_text(
-                oai_client, "intergenic_distance", fact, answer, reference_examples
-            )
-            if not question or question in existing_questions:
-                continue
-
-            existing_questions.add(question)
-            pairs.append(QAPair(
-                question=question, answer=answer, domain="intergenic_distance",
-                source_data=source_data, grading_type="numeric_tolerance",
-                tolerance=100,
-            ))
-            print(f"  [{len(pairs)}/{target}] {g1['symbol']} → {g2['symbol']}: {distance} bp")
-            await asyncio.sleep(0.3)
-
-    # ---- Strategy 2: Fetch genes in random 2Mb windows from UCSC ----
-    if len(pairs) < target:
-        print(f"  Strategy 1 yielded {len(pairs)} pairs, using Strategy 2 (random UCSC windows)...")
-        attempts = 0
-        max_attempts = (target - len(pairs)) * 5
-        while len(pairs) < target and attempts < max_attempts:
-            attempts += 1
-            chrom = random.choice(STANDARD_CHROMS)
-            chrom_size = HG38_CHROMOSOMES[chrom]
-            window = 2_000_000
-            margin = max(5_000_000, chrom_size // 10)
-            start = random.randint(margin, chrom_size - margin - window)
-            end = start + window
-
-            records = await ucsc_fetch_gene_track(http_client, chrom=chrom, start=start, end=end)
-            if not records:
-                continue
-
-            # Parse and find NM_ transcripts, pick one per gene symbol
-            seen_symbols: dict[str, dict] = {}
-            for r in records:
-                parsed = parse_gene_record(r)
-                if not parsed["name"].startswith("NM_"):
-                    continue
-                sym = parsed["name2"]
-                if not sym or sym in seen_symbols:
-                    continue
-                if parsed["exonCount"] < 2:
-                    continue
-                seen_symbols[sym] = parsed
-
-            if len(seen_symbols) < 2:
-                continue
-
-            # Sort by txStart
-            sorted_genes = sorted(seen_symbols.values(), key=lambda x: x["txStart"])
-            for i in range(len(sorted_genes) - 1):
-                if len(pairs) >= target:
-                    break
-                g1 = sorted_genes[i]
-                g2 = sorted_genes[i + 1]
-                pair_key = f"{g1['name2']}:{g2['name2']}"
-                if pair_key in used_gene_pairs:
-                    continue
-                distance = g2["txStart"] - g1["txEnd"]
-                if distance <= 0:
-                    continue
-
-                used_gene_pairs.add(pair_key)
-                answer = json.dumps({"intergenic_distance_bp": str(distance)})
-                source_data = f"{g1['name2']}:{chrom}:{g1['txEnd']},{g2['name2']}:{chrom}:{g2['txStart']}"
-                fact = f"On {chrom} in hg38, {g1['name2']} ({g1['name']}) ends at {g1['txEnd']} and {g2['name2']} ({g2['name']}) starts at {g2['txStart']}. The intergenic distance is {distance} bp."
-
-                question = await generate_question_text(
-                    oai_client, "intergenic_distance", fact, answer, reference_examples
-                )
-                if not question or question in existing_questions:
-                    continue
-
-                existing_questions.add(question)
-                pairs.append(QAPair(
-                    question=question, answer=answer, domain="intergenic_distance",
-                    source_data=source_data, grading_type="numeric_tolerance",
-                    tolerance=100,
-                ))
-                print(f"  [{len(pairs)}/{target}] {g1['name2']} → {g2['name2']}: {distance} bp (window scan)")
-                await asyncio.sleep(0.3)
-
-    return pairs
-
-
-async def generate_exon_properties_tasks(
-    http_client: httpx.AsyncClient,
-    oai_client: AsyncOpenAI,
-    genes: list[dict],
-    reference_examples: str,
-    existing_questions: set[str],
-    target: int = 100,
-) -> list[QAPair]:
-    """Generate exon_properties domain tasks."""
-    print(f"\n{'='*60}")
-    print("Generating exon_properties tasks")
-    print(f"{'='*60}")
-
-    pairs = []
-    used_genes: set[str] = set()
-
-    for g in genes:
-        if len(pairs) >= target:
-            break
-        if g["symbol"] in used_genes:
-            continue
-
-        ucsc_data = g.get("_ucsc")
-        if not ucsc_data:
-            ucsc_data = await fetch_gene_ucsc_data(http_client, g["symbol"], g["chromosome"], g.get("ncbi_start"), g.get("ncbi_end"))
-        if not ucsc_data:
-            continue
-
-        exon_count = ucsc_data["exonCount"]
-        exon_starts = ucsc_data["exonStarts"]
-        exon_ends = ucsc_data["exonEnds"]
-
-        if exon_count < 2 or len(exon_starts) != len(exon_ends):
-            continue
-
-        used_genes.add(g["symbol"])
-
-        # Alternate between exon count and specific exon length questions
-        if len(pairs) % 2 == 0:
-            # Exon count question
-            answer = json.dumps({"exon_count": str(exon_count)})
-            source_data = f"{g['symbol']}:{ucsc_data['name']}:exon_count={exon_count}"
-            fact = f"The canonical transcript {ucsc_data['name']} of {g['symbol']} on {ucsc_data['chrom']} has {exon_count} exons."
-
-        else:
-            # Specific exon length question
-            exon_idx = random.randint(0, min(exon_count - 1, len(exon_starts) - 1))
-            exon_len = exon_ends[exon_idx] - exon_starts[exon_idx]
-            exon_num = exon_idx + 1  # 1-indexed for human readability
-            answer = json.dumps({"exon_length_bp": str(exon_len)})
-            source_data = f"{g['symbol']}:{ucsc_data['name']}:exon{exon_num}={exon_starts[exon_idx]}-{exon_ends[exon_idx]}"
-            fact = f"Exon {exon_num} of {g['symbol']} ({ucsc_data['name']}) on {ucsc_data['chrom']} spans {exon_starts[exon_idx]}-{exon_ends[exon_idx]}, length {exon_len} bp."
-
-        question = await generate_question_text(
-            oai_client, "exon_properties", fact, answer, reference_examples
-        )
-        if not question or question in existing_questions:
-            continue
-
-        existing_questions.add(question)
-        pairs.append(QAPair(
-            question=question, answer=answer, domain="exon_properties",
-            source_data=source_data, grading_type="exact_match",
-        ))
-        print(f"  [{len(pairs)}/{target}] {g['symbol']} exon data")
         await asyncio.sleep(0.3)
 
     return pairs
@@ -1576,16 +1302,10 @@ async def main():
                 http_client, oai_client, reference_examples, existing_questions),
             "gc_content": lambda: generate_gc_content_tasks(
                 http_client, oai_client, validated_genes, reference_examples, existing_questions),
-            "gene_genomic_span": lambda: generate_gene_span_tasks(
-                http_client, oai_client, validated_genes, reference_examples, existing_questions),
             "chromosome_stats": lambda: generate_chromosome_stats_tasks(
                 http_client, oai_client, reference_examples, existing_questions),
             "cytoband_mapping": lambda: generate_cytoband_tasks(
                 http_client, oai_client, reference_examples, existing_questions),
-            "intergenic_distance": lambda: generate_intergenic_distance_tasks(
-                http_client, oai_client, validated_genes, reference_examples, existing_questions),
-            "exon_properties": lambda: generate_exon_properties_tasks(
-                http_client, oai_client, validated_genes, reference_examples, existing_questions),
             "nucleotide_composition": lambda: generate_nucleotide_composition_tasks(
                 http_client, oai_client, reference_examples, existing_questions),
             "coding_noncoding_ratio": lambda: generate_coding_noncoding_tasks(
