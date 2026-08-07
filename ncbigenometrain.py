@@ -398,11 +398,18 @@ class NCBIGenomeTrain(Environment):
     async def bash(self, params: BashInput) -> ToolOutput:
         """Run a bash command in a Linux sandbox with network access and python3.
 
-        Use this for anything that needs exact computation over sequence data —
-        downloading a full region in one request and counting bases, rather than
-        reassembling it by hand from paginated fetch_url output. Example:
-        curl the UCSC REST sequence endpoint and pipe the DNA into python3 to
-        count G and C. State persists between calls for the same task.
+        Use this for anything needing exact computation over sequence data —
+        download a full region in one request and count bases, rather than
+        reassembling it by hand from paginated fetch_url output. State persists
+        between calls for the same task. A working sequence endpoint:
+
+            curl -s "https://api.genome.ucsc.edu/getData/sequence\
+?genome=hg38;chrom=chr1;start=112911846;end=112956196"
+
+        which returns JSON with the region's sequence under the "dna" key. Note
+        that this endpoint's coordinates are 0-based half-open, while genomic
+        coordinates quoted in a question are 1-based inclusive: to fetch the
+        region a question names, pass start-1 and end unchanged.
         """
         if self.sandbox is None:
             return ToolOutput(

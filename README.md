@@ -15,6 +15,7 @@ This environment complements [RefSeqTrain](https://openreward.ai/GeneralReasonin
 - Looking up gene genomic coordinates and spans in the hg38 assembly
 - Querying chromosome sizes, cytobands, and assembly-level statistics
 - Multi-step research: searching databases, fetching genomic data, and computing derived values
+- Shell access: running commands in a networked Linux sandbox (`bash`) to download reference sequence and compute over it exactly, rather than tallying it by hand
 
 ## Compute Requirements
 
