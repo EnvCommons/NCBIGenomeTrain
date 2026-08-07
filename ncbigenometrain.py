@@ -241,11 +241,18 @@ class NCBIGenomeTrain(Environment):
         return ALL_DATA.get(split, [])
 
     async def get_prompt(self) -> List[TextBlock]:
+        # gc_content gold is a 0-1 fraction, so the unit has to be stated or a
+        # correct percent answer grades as wrong.
+        unit_hint = (
+            " Express each GC content value as a decimal fraction between 0 and 1"
+            " (e.g. 0.42), not as a percentage."
+            if self.config.domain == "gc_content" else ""
+        )
         prompt_text = (
             f"{self.config.question}\n\n"
             f"Use the available tools to research this question about the hg38 human reference genome. "
             f"You can search the web, fetch URLs from NCBI or UCSC Genome Browser, and submit your answer. "
-            f"Your answer must be a JSON object. When you have it, reply with an ordinary "
+            f"Your answer must be a JSON object.{unit_hint} When you have it, reply with an ordinary "
             f"message (no tool call) containing that JSON object — that message is graded."
         )
         return [TextBlock(text=prompt_text)]
