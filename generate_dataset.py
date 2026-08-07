@@ -324,18 +324,16 @@ async def esummary_gene(
 # ============= Computation Helpers =============
 
 def compute_gc_content(sequence: str) -> float:
-    """Compute GC content as a percentage, rounded to 2 decimal places.
+    """Compute GC content as a 0-1 fraction, rounded to 2 decimal places.
 
-    Percent is the standard convention for GC content and the one every source
-    an agent can reach reports: Ensembl BioMart's `percentage_gene_gc_content`,
-    UCSC's gc5Base track, EMBOSS geecee. It also matches this dataset's other
-    ratio domain, `intronic_percentage`.
+    Fraction rather than the more conventional percentage, because the 200
+    gc_content tasks already in the dataset carry fraction gold.
     """
     seq = sequence.upper()
     if not seq:
         return 0.0
     gc = sum(1 for c in seq if c in "GC")
-    return round(gc / len(seq) * 100, 2)
+    return round(gc / len(seq), 2)
 
 
 def count_nucleotides(sequence: str) -> dict[str, int]:
@@ -744,11 +742,11 @@ async def generate_gc_content_tasks(
         source_data = ",".join(source_parts)
 
         gene_names = ", ".join(gr["symbol"] for gr in gene_results)
-        # The unit must survive into the generated question: without it the answer
-        # format is ambiguous and a correct percent answer grades as wrong.
+        # The unit must survive into the generated question: without it a correct
+        # answer in percent grades as wrong against this dataset's fraction gold.
         fact = f"GC content computed from hg38 genomic sequences for genes: {gene_names}. " + \
-               "; ".join(f"{gr['symbol']} ({gr['transcript']}, {gr['chrom']}:{gr['txStart']}-{gr['txEnd']}): GC content = {gr['gc_content']:.2f}%" for gr in gene_results) + \
-               " Report each value as a percentage."
+               "; ".join(f"{gr['symbol']} ({gr['transcript']}, {gr['chrom']}:{gr['txStart']}-{gr['txEnd']}): GC content = {gr['gc_content']:.2f}" for gr in gene_results) + \
+               " Report each value as a decimal fraction between 0 and 1, not as a percentage."
 
         question = await generate_question_text(
             oai_client, "gc_content", fact, answer, reference_examples
@@ -763,9 +761,7 @@ async def generate_gc_content_tasks(
             domain="gc_content",
             source_data=source_data,
             grading_type="numeric_tolerance",
-            # In the gold answer's units: 2.0 percentage points, the same real-world
-            # leniency the old 0.02 gave on a 0-1 fraction.
-            tolerance=2.0,
+            tolerance=0.02,
         ))
         print(f"  [{len(pairs)}/{target}] GC content for {gene_names}")
         await asyncio.sleep(0.3)
