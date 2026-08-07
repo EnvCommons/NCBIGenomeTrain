@@ -56,7 +56,7 @@ async def verify_chromosome_stats():
 async def verify_gc_content():
     """Verify GC content for SUZ12 (chr17:31937006-32001038)."""
     print("\n=== Verifying gc_content (SUZ12) ===")
-    expected_gc = 0.41
+    expected_gc = 41.0  # percent, matching compute_gc_content
 
     async with httpx.AsyncClient() as client:
         resp = await client.get(
@@ -68,12 +68,12 @@ async def verify_gc_content():
         seq = data.get("dna", "").upper()
 
     gc_count = sum(1 for c in seq if c in "GC")
-    actual_gc = round(gc_count / len(seq), 2)
+    actual_gc = round(gc_count / len(seq) * 100, 2)
     print(f"  Seq length: {len(seq)}")
-    print(f"  Expected GC: {expected_gc}")
-    print(f"  Computed GC: {actual_gc}")
-    match = abs(actual_gc - expected_gc) <= 0.02
-    print(f"  Match (within tol 0.02): {match}")
+    print(f"  Expected GC: {expected_gc}%")
+    print(f"  Computed GC: {actual_gc}%")
+    match = abs(actual_gc - expected_gc) <= 2.0
+    print(f"  Match (within tol 2.0 percentage points): {match}")
     return match
 
 
