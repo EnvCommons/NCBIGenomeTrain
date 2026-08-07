@@ -2,8 +2,8 @@
 NCBIGenomeTrain Environment
 
 A training environment with 700 QA pairs across 7 genome-level domains.
-Agents research questions using web search and URL fetching, then submit
-structured JSON answers about the hg38 human reference genome.
+Agents research questions using web search, URL fetching and a bash sandbox,
+then submit structured JSON answers about the hg38 human reference genome.
 
 Domains: reference_sequence, gc_content, chromosome_stats, cytoband_mapping,
 nucleotide_composition, coding_noncoding_ratio, sequence_motif.
@@ -20,6 +20,7 @@ import openai
 from pydantic import BaseModel, Field
 from tavily import AsyncTavilyClient
 
+from openreward import AsyncOpenReward, SandboxSettings
 from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, terminal, tool
 from constants import NCBIGENOMETRAIN_JSONL
 
@@ -135,6 +136,13 @@ class WebSearchInput(BaseModel):
     query: str = Field(
         ...,
         description="Search query to find genome information from NCBI, UCSC, or other scientific databases",
+    )
+
+
+class BashInput(BaseModel):
+    command: str = Field(
+        ...,
+        description="Shell command to run in the sandbox (network and python3 available)",
     )
 
 
@@ -302,6 +310,20 @@ class NCBIGenomeTrain(Environment):
         self.openai_client = openai.AsyncClient(api_key=openai_api_key)
         self.tavily_client = AsyncTavilyClient(api_key=tavily_api_key)
 
+        or_api_key = secrets.get("api_key")
+        if not or_api_key:
+            raise ValueError("OpenReward API key must be provided via secrets['api_key']")
+
+        self._sandbox_started = False
+        self.sandbox = AsyncOpenReward(api_key=or_api_key).sandbox(SandboxSettings(
+            environment="GeneralReasoning/NCBIGenomeTrain",
+            image="generalreasoning/python-ds:3.12-tools",
+            machine_size="1:2",
+            # Network stays open: the point of bash is to pull a full region in one
+            # request instead of reassembling it from paginated fetch_url pages.
+            block_network=False,
+        ))
+
     @classmethod
     def list_splits(cls) -> list[str]:
         return ["train"]
@@ -309,6 +331,11 @@ class NCBIGenomeTrain(Environment):
     @classmethod
     def list_tasks(cls, split: str) -> list[JSONObject]:
         return ALL_DATA.get(split, [])
+
+    async def teardown(self) -> None:
+        if self._sandbox_started:
+            await self.sandbox.stop()
+            self._sandbox_started = False
 
     async def get_prompt(self) -> List[TextBlock]:
         # gc_content gold is a 0-1 fraction, so the unit has to be stated or a
@@ -321,7 +348,9 @@ class NCBIGenomeTrain(Environment):
         prompt_text = (
             f"{self.config.question}\n\n"
             f"Use the available tools to research this question about the hg38 human reference genome. "
-            f"You can search the web, fetch URLs from NCBI or UCSC Genome Browser, and submit your answer. "
+            f"You can search the web, fetch URLs from NCBI or UCSC Genome Browser, run shell commands "
+            f"in a Linux sandbox (bash, with network access and Python available) to download and "
+            f"compute over sequence data, and submit your answer. "
             f"Your answer must be a JSON object.{unit_hint} When you have it, reply with an ordinary "
             f"message (no tool call) containing that JSON object — that message is graded."
         )
@@ -473,6 +502,48 @@ class NCBIGenomeTrain(Environment):
             return None, f"unexpected {type(e).__name__}: {e}"
 
     @tool
+    async def bash(self, params: BashInput) -> ToolOutput:
+        """Run a bash command in a Linux sandbox with network access and python3.
+
+        Use this for anything needing exact computation over sequence data —
+        download a full region in one request and count bases, rather than
+        reassembling it by hand from paginated fetch_url output. State persists
+        between calls for the same task. A working sequence endpoint:
+
+            curl -s "https://api.genome.ucsc.edu/getData/sequence\
+?genome=hg38;chrom=chr1;start=112911846;end=112956196"
+
+        which returns JSON with the region's sequence under the "dna" key. Note
+        that this endpoint's coordinates are 0-based half-open, while genomic
+        coordinates quoted in a question are 1-based inclusive: to fetch the
+        region a question names, pass start-1 and end unchanged.
+        """
+        # Started on first use so lookup-only tasks never pay for a sandbox pod.
+        if not self._sandbox_started:
+            try:
+                await self.sandbox.start()
+                self._sandbox_started = True
+            except Exception as e:
+                return ToolOutput(
+                    metadata={"error": "sandbox_start_failed", "detail": str(e)[:400]},
+                    blocks=[TextBlock(text=f"Could not start the sandbox: {e}")],
+                    reward=0.0,
+                    finished=False,
+                )
+
+        result = await self.sandbox.run(params.command.strip())
+        output, code = result
+        if result.truncated:
+            output = f"...(truncated, output exceeded limit)\n{output}"
+
+        return ToolOutput(
+            metadata={"output": output, "exit_code": code, "truncated": result.truncated},
+            blocks=[TextBlock(text=f"{output}\n\n(exit {code})")],
+            reward=0.0,
+            finished=False,
+        )
+
+    @tool
     async def fetch_url(self, params: FetchUrlInput) -> ToolOutput:
         """Fetch content from a URL (e.g., NCBI, UCSC Genome Browser pages, or REST API endpoints)."""
         content = None
@@ -546,7 +617,7 @@ class NCBIGenomeTrain(Environment):
         """Grade the assistant's final message against the expected answer.
 
         Terminal tool: hidden from the agent, which researches with web_search /
-        fetch_url and then writes its answer as an ordinary message. The harness
+        fetch_url / bash and then writes its answer as an ordinary message. The harness
         routes that text here; _grade_answer parses it as JSON, falling back to
         extracting an embedded JSON object and then to LLM grading.
         """

@@ -15,10 +15,13 @@ This environment complements [RefSeqTrain](https://openreward.ai/GeneralReasonin
 - Looking up gene genomic coordinates and spans in the hg38 assembly
 - Querying chromosome sizes, cytobands, and assembly-level statistics
 - Multi-step research: searching databases, fetching genomic data, and computing derived values
+- Shell access: running commands in a networked Linux sandbox (`bash`) to download reference sequence and compute over it exactly, rather than tallying it by hand
 
 ## Compute Requirements
 
-Agents are given a standard environment with no sandbox or file system access.
+Agents are given a Linux sandbox (1 CPU, 2 GB, `generalreasoning/python-ds:3.12-tools`)
+reachable through the `bash` tool, with network access and `python3`. It is started
+lazily on the first `bash` call, so tasks that only need lookups never allocate one.
 
 ## License
 
@@ -46,7 +49,7 @@ Each task provides a question about the hg38 genome. Answers are JSON objects (e
 
 ## Reward Structure
 
-Reward is sparse and binary, emitted when the agent replies with an ordinary message (no tool call), which ends the episode. The `web_search` and `fetch_url` tools always return reward 0.0 and do not end the episode.
+Reward is sparse and binary, emitted when the agent replies with an ordinary message (no tool call), which ends the episode. The `web_search`, `fetch_url` and `bash` tools always return reward 0.0 and do not end the episode.
 
 On submission, the agent's answer is evaluated using programmatic grading tailored to the question domain:
 
@@ -69,6 +72,7 @@ Data consists of a single JSONL file containing 1,000 QA pairs derived from the 
 |------|-------------|
 | `web_search` | Search the web using Tavily API. Returns up to 5 results with titles, URLs, and snippets. |
 | `fetch_url` | Fetch full text content from a URL. Supports pagination for long documents. |
+| `bash` | Run a shell command in a Linux sandbox with network access and `python3`. State persists across calls within a task. |
 
 Grading runs through a hidden `@terminal` tool rather than a tool the agent can
 call: replying with a plain message ends the rollout, and the JSON object in
@@ -76,9 +80,20 @@ that message is graded.
 
 Note that the `fetch_url` and `web_search` tools require Tavily, but are optional. If you want to use a different provider for search you can exclude these tools and use external tools instead.
 
+`bash` requires an OpenReward API key in `secrets["api_key"]`, used to start the
+sandbox; the environment raises at construction if it is absent, as the other
+sandbox-backed environments do. The sandbox itself is started lazily on the
+first `bash` call, so lookup-only tasks never pay for one.
+
+`bash` exists because the `gc_content` and `sequence_motif` domains require exact
+arithmetic over 40–100 kb of sequence. Without it the only route was
+reassembling that sequence from 10,000-character `fetch_url` pages and counting
+bases by hand — in one traced rollout that cost 78 minutes, 127 tool calls and
+4.5M input tokens and still landed outside tolerance.
+
 ## Time Horizon
 
-Multi-turn. Agents can perform multiple web searches and URL fetches before submitting a final answer.
+Multi-turn. Agents can perform multiple web searches, URL fetches and sandbox commands before submitting a final answer.
 
 ## Environment Difficulty
 
@@ -88,10 +103,21 @@ Multi-turn. Agents can perform multiple web searches and URL fetches before subm
 
 - OpenAI API key required for LLM-based grading fallback. Pass via `secrets={"openai_api_key": "..."}`.
 - Tavily API key required for web search and URL fetching. Pass via `secrets={"tavily_api_key": "..."}`.
+- OpenReward API key required to start the `bash` sandbox. Pass via `secrets={"api_key": "..."}`. The platform injects this implicitly, as it does for the other sandbox-backed environments.
 
 ## Safety
 
-Agents in NCBIGenomeTrain answer genome informatics questions using web search in a standard environment. The environment focuses on factual information retrieval and computation from publicly available hg38 reference genome data. It does not involve access to non-public data or personal genomic information. The environment does not present direct safety risks.
+Agents in NCBIGenomeTrain answer genome informatics questions using web search and a
+Linux sandbox. The environment focuses on factual information retrieval and computation
+from publicly available hg38 reference genome data. It does not involve access to
+non-public data or personal genomic information.
+
+The `bash` tool runs arbitrary agent-authored commands in an isolated per-task container
+with outbound network access, which it needs in order to download reference sequence
+from UCSC/NCBI. The container holds no task data and no reference answers — grading runs
+in the environment server process, out of the sandbox's reach — so the tool widens what
+an agent can compute, not what it can see. Network access is the one privilege worth
+reviewing: an agent can reach hosts beyond the genome databases from inside it.
 
 ## Citations
 
