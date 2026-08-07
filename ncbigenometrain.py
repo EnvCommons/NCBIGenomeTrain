@@ -24,6 +24,10 @@ from tavily import AsyncTavilyClient
 from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, terminal, tool
 from constants import NCBIGENOMETRAIN_JSONL
 
+# A sequence_motif region is exactly 100,000 bp, so a smaller page forces the agent
+# to re-fetch the same region many times before it can start counting.
+FETCH_URL_PAGE_SIZE = 100_000
+
 
 # ============= Data Loading =============
 
@@ -76,7 +80,7 @@ class FetchUrlInput(BaseModel):
     )
     page: int = Field(
         default=1,
-        description="Page number for paginated content (1-indexed, each page ~10000 chars)",
+        description=f"Page number for paginated content (1-indexed, each page ~{FETCH_URL_PAGE_SIZE} chars)",
     )
 
 
@@ -389,7 +393,7 @@ class NCBIGenomeTrain(Environment):
             )
 
         # Paginate content
-        page_size = 10000
+        page_size = FETCH_URL_PAGE_SIZE
         total_pages = max(1, (len(content) + page_size - 1) // page_size)
         page = max(1, min(params.page, total_pages))
         start = (page - 1) * page_size
