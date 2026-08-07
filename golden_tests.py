@@ -217,6 +217,84 @@ class TestNumericTolerance:
         result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
         assert not result["is_correct"]
 
+    def test_percent_literal_against_fraction_gold(self):
+        # An explicit % sign is the only accepted unit marker.
+        expected = {"gc_content": "0.41"}
+        submitted = {"gc_content": "41.0%"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert result["is_correct"]
+
+    def test_percent_literal_with_spacing(self):
+        expected = {"gc_content": "0.41"}
+        submitted = {"gc_content": " 41.0 % "}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert result["is_correct"]
+
+    def test_unmarked_number_is_taken_at_face_value(self):
+        # 41.0 with no % is NOT rescaled: a bare number always means what it says,
+        # so a genuinely wrong magnitude can never be silently rescued. Agents that
+        # answer in percent without the sign are still graded incorrect — the unit
+        # has to be pinned down in the question text, not guessed at here.
+        expected = {"gc_content": "0.41"}
+        submitted = {"gc_content": "41.0"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert not result["is_correct"]
+
+    def test_percent_literal_still_wrong_when_value_is_wrong(self):
+        # 38.0% -> 0.38, outside tolerance of 0.41.
+        expected = {"gc_content": "0.41"}
+        submitted = {"gc_content": "38.0%"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert not result["is_correct"]
+
+    def test_percent_literal_not_rescaled_against_percent_gold(self):
+        # Gold already in percent: the marked submission matches directly and must
+        # not be divided again.
+        expected = {"gc_content": "41.0"}
+        submitted = {"gc_content": "41.0%"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert result["is_correct"]
+
+    def test_percent_literal_does_not_touch_counts(self):
+        expected = {"exon_count": "15"}
+        submitted = {"exon_count": "1500%"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert not result["is_correct"]
+
+    def test_real_trace_answers_remain_incorrect_without_a_percent_sign(self):
+        # Documents the limit of this change. These are the answers real agents
+        # submitted in clinic runs 20260806-130351 / 20260805-123543: correct values
+        # in percent, but with no % sign, so they are still graded incorrect.
+        # Recovering them requires the question text to state the unit (or the gold
+        # answers to be regenerated in percent) — not a grader heuristic.
+        for expected, submitted in (
+            ({"PKD1_gc_content": "0.63", "SOX9_gc_content": "0.53"},
+             {"PKD1_gc_content": 63.10, "SOX9_gc_content": 53.37}),
+            ({"SLC16A1_gc_content": "0.40", "FHL2_gc_content": "0.45"},
+             {"SLC16A1_gc_content": 40.9, "FHL2_gc_content": 44.6}),
+        ):
+            result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+            assert not result["is_correct"]
+
+    def test_real_trace_answers_recovered_if_marked_as_percent(self):
+        # The same two answers, marked with %, do grade correct — so the grader is
+        # ready the moment the answer format is pinned down.
+        for expected, submitted in (
+            ({"PKD1_gc_content": "0.63", "SOX9_gc_content": "0.53"},
+             {"PKD1_gc_content": "63.10%", "SOX9_gc_content": "53.37%"}),
+            ({"SLC16A1_gc_content": "0.40", "FHL2_gc_content": "0.45"},
+             {"SLC16A1_gc_content": "40.9%", "FHL2_gc_content": "44.6%"}),
+        ):
+            result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+            assert result["is_correct"], result["grading_response"]
+
+    def test_genuinely_wrong_answer_stays_wrong_even_marked(self):
+        # Off by ~0.033 after conversion, so still incorrect with the % sign.
+        expected = {"GRN_gc_content": "0.58", "ATR_gc_content": "0.37"}
+        submitted = {"GRN_gc_content": "54.68%", "ATR_gc_content": "40.36%"}
+        result = _grade_numeric_tolerance(expected, submitted, tolerance=0.02)
+        assert not result["is_correct"]
+
     def test_gene_span_tolerance(self):
         expected = {"gene_span_bp": "64032"}
         submitted = {"gene_span_bp": "64100"}

@@ -115,7 +115,31 @@ def _normalize_value(val: str | int | float) -> str:
     s = str(val).strip().strip('"').strip("'")
     # Remove commas from numbers
     s = s.replace(",", "")
+    # A trailing % would make float() fail and fall through to exact match.
+    s = s.rstrip("%").strip()
     return s.lower()
+
+
+def _is_percent_literal(val: str | int | float) -> bool:
+    """True when the raw value carries an explicit trailing percent sign."""
+    return str(val).strip().strip('"').strip("'").strip().endswith("%")
+
+
+def _numeric_match(
+    exp_num: float, sub_num: float, tolerance: float, sub_is_percent: bool = False
+) -> bool:
+    """Compare two numbers within tolerance, honouring an explicit percent sign.
+
+    A trailing `%` is the only accepted unit marker: when the submission carries
+    one and the gold answer is a fraction, the submission is rescaled before
+    comparison. An unmarked number is always taken at face value, so a wrong
+    magnitude is never silently rescued.
+    """
+    if abs(exp_num - sub_num) <= tolerance:
+        return True
+    if sub_is_percent and 0.0 <= exp_num <= 1.0:
+        return abs(exp_num - sub_num / 100.0) <= tolerance
+    return False
 
 
 def _grade_sequence_match(expected: dict, submitted: dict) -> dict:
@@ -194,7 +218,7 @@ def _grade_numeric_tolerance(expected: dict, submitted: dict, tolerance: float) 
         try:
             exp_num = float(_normalize_value(exp_val))
             sub_num = float(_normalize_value(sub_val))
-            if abs(exp_num - sub_num) <= tolerance:
+            if _numeric_match(exp_num, sub_num, tolerance, _is_percent_literal(sub_val)):
                 correct += 1
             else:
                 details.append(f"{key}: expected {exp_num}, got {sub_num} (tolerance {tolerance})")
