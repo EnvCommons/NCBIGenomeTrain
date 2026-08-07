@@ -240,20 +240,19 @@ class NCBIGenomeTrain(Environment):
         self.openai_client = openai.AsyncClient(api_key=openai_api_key)
         self.tavily_client = AsyncTavilyClient(api_key=tavily_api_key)
 
-        # Missing api_key disables bash rather than raising, so the five domains
-        # that never needed a sandbox keep working if the secret isn't provisioned.
         or_api_key = secrets.get("api_key")
-        self.sandbox = None
+        if not or_api_key:
+            raise ValueError("OpenReward API key must be provided via secrets['api_key']")
+
         self._sandbox_started = False
-        if or_api_key:
-            self.sandbox = AsyncOpenReward(api_key=or_api_key).sandbox(SandboxSettings(
-                environment="GeneralReasoning/NCBIGenomeTrain",
-                image="generalreasoning/python-ds:3.12-tools",
-                machine_size="1:2",
-                # Network stays open: the point of bash is to pull a full region in one
-                # request instead of reassembling it from paginated fetch_url pages.
-                block_network=False,
-            ))
+        self.sandbox = AsyncOpenReward(api_key=or_api_key).sandbox(SandboxSettings(
+            environment="GeneralReasoning/NCBIGenomeTrain",
+            image="generalreasoning/python-ds:3.12-tools",
+            machine_size="1:2",
+            # Network stays open: the point of bash is to pull a full region in one
+            # request instead of reassembling it from paginated fetch_url pages.
+            block_network=False,
+        ))
 
     @classmethod
     def list_splits(cls) -> list[str]:
@@ -411,14 +410,6 @@ class NCBIGenomeTrain(Environment):
         coordinates quoted in a question are 1-based inclusive: to fetch the
         region a question names, pass start-1 and end unchanged.
         """
-        if self.sandbox is None:
-            return ToolOutput(
-                metadata={"error": "sandbox_unavailable"},
-                blocks=[TextBlock(text="The bash sandbox is unavailable for this run. Use fetch_url instead.")],
-                reward=0.0,
-                finished=False,
-            )
-
         # Started on first use so lookup-only tasks never pay for a sandbox pod.
         if not self._sandbox_started:
             try:

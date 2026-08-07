@@ -81,8 +81,8 @@ that message is graded.
 Note that the `fetch_url` and `web_search` tools require Tavily, but are optional. If you want to use a different provider for search you can exclude these tools and use external tools instead.
 
 `bash` requires an OpenReward API key in `secrets["api_key"]`, used to start the
-sandbox. If that secret is absent the tool reports itself unavailable and the
-rest of the environment continues to work; the sandbox is started lazily on the
+sandbox; the environment raises at construction if it is absent, as the other
+sandbox-backed environments do. The sandbox itself is started lazily on the
 first `bash` call, so lookup-only tasks never pay for one.
 
 `bash` exists because the `gc_content` and `sequence_motif` domains require exact
@@ -103,7 +103,7 @@ Multi-turn. Agents can perform multiple web searches, URL fetches and sandbox co
 
 - OpenAI API key required for LLM-based grading fallback. Pass via `secrets={"openai_api_key": "..."}`.
 - Tavily API key required for web search and URL fetching. Pass via `secrets={"tavily_api_key": "..."}`.
-- OpenReward API key required to start the `bash` sandbox. Pass via `secrets={"api_key": "..."}`. Optional: without it every other tool still works and `bash` reports itself unavailable.
+- OpenReward API key required to start the `bash` sandbox. Pass via `secrets={"api_key": "..."}`. The platform injects this implicitly, as it does for the other sandbox-backed environments.
 
 ## Safety
 
