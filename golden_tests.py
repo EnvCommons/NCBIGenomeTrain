@@ -338,7 +338,7 @@ async def test_submit_wrong_answer_via_tool(secrets, all_tasks):
     assert result.finished is True
 
 
-# ============= Test: web_search and fetch_url don't end episode =============
+# ============= Test: web_search and web_fetch don't end episode =============
 
 @pytest.mark.asyncio
 async def test_web_search_does_not_finish(secrets, all_tasks):
@@ -355,7 +355,7 @@ async def test_web_search_does_not_finish(secrets, all_tasks):
 
 @pytest.mark.asyncio
 async def test_fetch_url_ucsc_json_api(secrets, all_tasks):
-    """Test fetch_url works with UCSC REST API JSON endpoints (critical for sequence domains)."""
+    """Test web_fetch works with UCSC REST API JSON endpoints (critical for sequence domains)."""
     task = all_tasks[0]
     env = NCBIGenomeTrain(task, secrets)
 
@@ -364,7 +364,7 @@ async def test_fetch_url_ucsc_json_api(secrets, all_tasks):
     params = FetchUrlInput(
         url="https://api.genome.ucsc.edu/getData/sequence?genome=hg38;chrom=chr1;start=100000;end=100050",
     )
-    result = await env.fetch_url(params)
+    result = await env.web_fetch(params)
     assert result.reward == 0.0
     assert result.finished is False
     text = result.blocks[0].text
@@ -374,7 +374,7 @@ async def test_fetch_url_ucsc_json_api(secrets, all_tasks):
 
 @pytest.mark.asyncio
 async def test_fetch_url_ucsc_chromosome_list(secrets, all_tasks):
-    """Test fetch_url works with UCSC chromosome list API."""
+    """Test web_fetch works with UCSC chromosome list API."""
     task = all_tasks[0]
     env = NCBIGenomeTrain(task, secrets)
 
@@ -382,7 +382,7 @@ async def test_fetch_url_ucsc_chromosome_list(secrets, all_tasks):
     params = FetchUrlInput(
         url="https://api.genome.ucsc.edu/list/chromosomes?genome=hg38",
     )
-    result = await env.fetch_url(params)
+    result = await env.web_fetch(params)
     text = result.blocks[0].text
     assert "chr1" in text, f"Expected 'chr1' in chromosome list, got: {text[:200]}"
 

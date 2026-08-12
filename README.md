@@ -49,7 +49,7 @@ Each task provides a question about the hg38 genome. Answers are JSON objects (e
 
 ## Reward Structure
 
-Reward is sparse and binary, emitted when the agent replies with an ordinary message (no tool call), which ends the episode. The `web_search`, `fetch_url` and `bash` tools always return reward 0.0 and do not end the episode.
+Reward is sparse and binary, emitted when the agent replies with an ordinary message (no tool call), which ends the episode. The `web_search`, `web_fetch` and `bash` tools always return reward 0.0 and do not end the episode.
 
 On submission, the agent's answer is evaluated using programmatic grading tailored to the question domain:
 
@@ -70,15 +70,15 @@ Data consists of a single JSONL file containing 1,000 QA pairs derived from the 
 
 | Tool | Description |
 |------|-------------|
-| `web_search` | Search the web using Tavily API. Returns up to 5 results with titles, URLs, and snippets. |
-| `fetch_url` | Fetch full text content from a URL. Supports pagination for long documents. |
+| `web_search` | Search the web. Returns up to 5 results with titles, URLs, and snippets. |
+| `web_fetch` | Fetch full text content from a URL. Supports pagination for long documents. |
 | `bash` | Run a shell command in a Linux sandbox with network access and `python3`. State persists across calls within a task. |
 
 Grading runs through a hidden `@terminal` tool rather than a tool the agent can
 call: replying with a plain message ends the rollout, and the JSON object in
 that message is graded.
 
-Note that the `fetch_url` and `web_search` tools require Tavily, but are optional. If you want to use a different provider for search you can exclude these tools and use external tools instead.
+Note that the `web_fetch` and `web_search` tools require Tavily, but are optional. If you want to use a different provider for search you can exclude these tools and use external tools instead.
 
 `bash` requires an OpenReward API key in `secrets["api_key"]`, used to start the
 sandbox; the environment raises at construction if it is absent, as the other
@@ -87,7 +87,7 @@ first `bash` call, so lookup-only tasks never pay for one.
 
 `bash` exists because the `gc_content` and `sequence_motif` domains require exact
 arithmetic over 40–100 kb of sequence. Without it the only route was
-reassembling that sequence from 10,000-character `fetch_url` pages and counting
+reassembling that sequence from 10,000-character `web_fetch` pages and counting
 bases by hand — in one traced rollout that cost 78 minutes, 127 tool calls and
 4.5M input tokens and still landed outside tolerance.
 
@@ -102,7 +102,7 @@ Multi-turn. Agents can perform multiple web searches, URL fetches and sandbox co
 ## Other Environment Requirements
 
 - OpenAI API key required for LLM-based grading fallback. Pass via `secrets={"openai_api_key": "..."}`.
-- Tavily API key required for web search and URL fetching. Pass via `secrets={"tavily_api_key": "..."}`.
+- Search credentials — whichever the configured backend needs: `api_key` for the default backsearch backend, or `tavily_api_key` when the server runs with `OPENREWARD_SEARCH_BACKEND=tavily`. Both fall back to the server process environment (`OPENREWARD_API_KEY` / `TAVILY_API_KEY`).
 - OpenReward API key required to start the `bash` sandbox. Pass via `secrets={"api_key": "..."}`. The platform injects this implicitly, as it does for the other sandbox-backed environments.
 
 ## Safety

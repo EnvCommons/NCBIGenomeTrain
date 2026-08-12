@@ -1,7 +1,7 @@
 """Agent loop for NCBIGenomeTrain.
 
 NCBIGenomeTrain uses a one-argument @terminal tool: the grader is hidden from
-the model, which researches with web_search / fetch_url and then writes its
+the model, which researches with web_search / web_fetch and then writes its
 answer as an ordinary message containing a JSON object. The harness sees a
 message with no tool calls and routes its text to
 session.call_terminal_tool(), which parses the JSON (directly, or extracted
@@ -46,7 +46,9 @@ async def main():
     NUM_TASKS = int(os.environ.get("NUM_TASKS", "2"))
     MAX_TURNS = int(os.environ.get("MAX_TURNS", "30"))
     OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-    TAVILY_API_KEY = os.environ["TAVILY_API_KEY"]
+    # Optional: whichever the server's OPENREWARD_SEARCH_BACKEND needs.
+    TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
+    OPENREWARD_API_KEY = os.environ.get("OPENREWARD_API_KEY", "")
 
     # Deployed environment unless LOCAL=1.
     base_url = "http://localhost:8080" if os.environ.get("LOCAL") else None
@@ -95,7 +97,8 @@ async def main():
             task=task,
             secrets={
                 "openai_api_key": OPENAI_API_KEY,
-                "tavily_api_key": TAVILY_API_KEY,
+                **({"tavily_api_key": TAVILY_API_KEY} if TAVILY_API_KEY else {}),
+                **({"api_key": OPENREWARD_API_KEY} if OPENREWARD_API_KEY else {}),
             },
         ) as session:
             # The whole point: ask the environment which convention it uses.

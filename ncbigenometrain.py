@@ -18,16 +18,17 @@ from typing import List
 import httpx
 import openai
 from pydantic import BaseModel, Field
-from tavily import AsyncTavilyClient
 
 from openreward import AsyncOpenReward, SandboxSettings
 from openreward.environments import Environment, JSONObject, TextBlock, ToolOutput, terminal, tool
+from openreward.toolsets import WebToolset
+from openreward.toolsets._web_common import WebFetchParams
 from constants import NCBIGENOMETRAIN_JSONL
 
 
 # ============= Fetch diagnostics =============
 
-# Content types with no useful text form, so fetch_url can say so instead of "no content".
+# Content types with no useful text form, so web_fetch can say so instead of "no content".
 _BINARY_CONTENT_HINTS = (
     "application/octet-stream",
     "application/x-bigwig",
@@ -78,7 +79,7 @@ def _search_failure_reason(exc: Exception) -> str:
     if "429" in text or "rate limit" in text or "quota" in text:
         return (
             f"the search backend is rate-limiting or out of quota ({name}); slow down, or use "
-            f"fetch_url against a known endpoint instead of searching"
+            f"web_fetch against a known endpoint instead of searching"
         )
     if "timeout" in text or "timed out" in text:
         return f"the search backend timed out ({name}); retrying may help"
@@ -132,28 +133,53 @@ class NCBIGenomeQATaskSpec(BaseModel):
     tolerance: float = 0.0
 
 
-class WebSearchInput(BaseModel):
-    query: str = Field(
-        ...,
-        description="Search query to find genome information from NCBI, UCSC, or other scientific databases",
-    )
+NCBI_MAX_FETCH_CHARS = 100_000
+
+
+class FallbackWebToolset(WebToolset):
+    """WebToolset whose web_fetch falls back to a direct HTTP GET.
+
+    Subclassing rather than defining web_fetch on the environment: the framework
+    rejects a tool name defined in both an environment and its toolset, so the
+    override has to live here. web_search is inherited unchanged.
+
+    Many NCBI and UCSC endpoints answer with JSON, plain text, or a
+    JavaScript-only shell, none of which a generic extractor reads usefully — so
+    an errored or near-empty backend fetch retries directly over HTTP.
+    """
+
+    @tool
+    async def web_fetch(self, params: WebFetchParams) -> ToolOutput:
+        out = await super().web_fetch(params)
+        meta = out.metadata or {}
+        text = out.blocks[0].text if out.blocks else ""
+        if not meta.get("error") and len(str(meta.get("content") or text).strip()) >= 10:
+            return out
+
+        direct, reason = await self.env._direct_fetch(params.url)
+        if not direct:
+            extra = f"\n\nDirect fetch also failed: {reason}" if reason else ""
+            return ToolOutput(
+                blocks=[TextBlock(type="text", text=text + extra)],
+                metadata={**meta, "url": params.url, "direct_fetch_error": reason},
+                reward=0.0,
+                finished=False,
+            )
+        body = direct[:NCBI_MAX_FETCH_CHARS]
+        if len(direct) > NCBI_MAX_FETCH_CHARS:
+            body += "\n... (truncated)"
+        return ToolOutput(
+            blocks=[TextBlock(type="text", text=f"Content from {params.url}:\n\n{body}")],
+            metadata={"url": params.url, "source": "direct-http", "total_length": len(direct)},
+            reward=0.0,
+            finished=False,
+        )
 
 
 class BashInput(BaseModel):
     command: str = Field(
         ...,
         description="Shell command to run in the sandbox (network and python3 available)",
-    )
-
-
-class FetchUrlInput(BaseModel):
-    url: str = Field(
-        ...,
-        description="URL to fetch content from (e.g., NCBI, UCSC Genome Browser pages)",
-    )
-    page: int = Field(
-        default=1,
-        description="Page number for paginated content (1-indexed, each page ~10000 chars)",
     )
 
 
@@ -295,6 +321,19 @@ def _grade_numeric_tolerance(expected: dict, submitted: dict, tolerance: float) 
 class NCBIGenomeTrain(Environment):
     """hg38 genome-level QA environment with web search tools."""
 
+    # web_search / web_fetch come from the SDK rather than being hand-rolled here.
+    # Which provider answers is process configuration (OPENREWARD_SEARCH_BACKEND,
+    # default "backsearch"), so changing search provider needs no change here.
+    #
+    # The toolset owns the error split too: an unfetchable page stays tool output
+    # the agent can act on, while a missing key or exhausted quota raises so the
+    # rollout ends with a blank reward rather than a score that reads as a bad answer.
+    toolsets = [FallbackWebToolset]
+
+    # Search hits keep their snippets, as the prompt promises. Off in the SDK by
+    # default, which would force a fetch per candidate just to triage results.
+    web_include_snippets = True
+
     def __init__(self, task_spec: JSONObject, secrets: dict[str, str] = {}) -> None:
         super().__init__(task_spec)
         self.config = NCBIGenomeQATaskSpec.model_validate(task_spec)
@@ -303,12 +342,13 @@ class NCBIGenomeTrain(Environment):
         if not openai_api_key:
             raise ValueError("OpenAI API key must be provided via secrets['openai_api_key']")
 
-        tavily_api_key = secrets.get("tavily_api_key")
-        if not tavily_api_key:
-            raise ValueError("Tavily API key must be provided via secrets['tavily_api_key']")
+        # Read live by WebToolset on every tool call, so the search backend takes its
+        # credentials from the session rather than the server process. The configured
+        # backend picks the key it needs: `api_key` for backsearch, `tavily_api_key`
+        # for tavily. No up-front check — which key is required depends on the backend.
+        self.search_secrets = secrets
 
         self.openai_client = openai.AsyncClient(api_key=openai_api_key)
-        self.tavily_client = AsyncTavilyClient(api_key=tavily_api_key)
 
         or_api_key = secrets.get("api_key")
         if not or_api_key:
@@ -320,7 +360,7 @@ class NCBIGenomeTrain(Environment):
             image="generalreasoning/python-ds:3.12-tools",
             machine_size="1:2",
             # Network stays open: the point of bash is to pull a full region in one
-            # request instead of reassembling it from paginated fetch_url pages.
+            # request instead of reassembling it from paginated web_fetch pages.
             block_network=False,
         ))
 
@@ -420,39 +460,6 @@ class NCBIGenomeTrain(Environment):
 
     # ============= Tools =============
 
-    @tool
-    async def web_search(self, params: WebSearchInput) -> ToolOutput:
-        """Search the web for genome information from NCBI, UCSC, or other databases."""
-        try:
-            results = await self.tavily_client.search(
-                query=params.query,
-                search_depth="basic",
-                max_results=5,
-            )
-            formatted = []
-            for r in results.get("results", []):
-                formatted.append(
-                    f"Title: {r.get('title', '')}\n"
-                    f"URL: {r.get('url', '')}\n"
-                    f"Snippet: {r.get('content', '')}\n"
-                )
-            result_text = (
-                "\n---\n".join(formatted) if formatted
-                else "No results found. The search ran successfully but matched nothing — "
-                     "try different terms rather than retrying this query."
-            )
-            search_error = None
-        except Exception as e:  # noqa: BLE001 - reported to the agent, not swallowed
-            search_error = _search_failure_reason(e)
-            result_text = f"Search failed: {search_error}"
-
-        return ToolOutput(
-            metadata={"query": params.query, "search_error": search_error},
-            blocks=[TextBlock(text=result_text)],
-            reward=0.0,
-            finished=False,
-        )
-
     async def _direct_fetch(self, url: str) -> tuple[str | None, str | None]:
         """Fetch a URL over HTTP, returning (content, failure_reason) with exactly one set."""
         try:
@@ -507,7 +514,7 @@ class NCBIGenomeTrain(Environment):
 
         Use this for anything needing exact computation over sequence data —
         download a full region in one request and count bases, rather than
-        reassembling it by hand from paginated fetch_url output. State persists
+        reassembling it by hand from paginated web_fetch output. State persists
         between calls for the same task. A working sequence endpoint:
 
             curl -s "https://api.genome.ucsc.edu/getData/sequence\
@@ -543,81 +550,13 @@ class NCBIGenomeTrain(Environment):
             finished=False,
         )
 
-    @tool
-    async def fetch_url(self, params: FetchUrlInput) -> ToolOutput:
-        """Fetch content from a URL (e.g., NCBI, UCSC Genome Browser pages, or REST API endpoints)."""
-        content = None
-        tavily_error: str | None = None
-        direct_error: str | None = None
-
-        # Try Tavily extract first (good for HTML pages)
-        try:
-            result = await self.tavily_client.extract(urls=[params.url])
-            raw_results = result.get("results", [])
-            if raw_results:
-                content = raw_results[0].get("raw_content", "") or raw_results[0].get("content", "")
-                if not content or len(content.strip()) < 10:
-                    content = None
-                    tavily_error = "extracted fewer than 10 characters of text"
-            else:
-                tavily_error = "returned no results for this URL"
-        except Exception as e:  # noqa: BLE001 - reported to the agent, not swallowed
-            tavily_error = f"{type(e).__name__}: {e}"
-
-        # Fall back to direct HTTP fetch (handles JSON APIs, raw text endpoints)
-        if not content:
-            content, direct_error = await self._direct_fetch(params.url)
-
-        if not content:
-            return ToolOutput(
-                metadata={
-                    "url": params.url,
-                    "error": "No content extracted",
-                    "tavily_error": tavily_error,
-                    "direct_fetch_error": direct_error,
-                },
-                blocks=[TextBlock(text=_fetch_failure_message(params.url, tavily_error, direct_error))],
-                reward=0.0,
-                finished=False,
-            )
-
-        # Paginate content
-        page_size = 10000
-        total_pages = max(1, (len(content) + page_size - 1) // page_size)
-        page = max(1, min(params.page, total_pages))
-        start = (page - 1) * page_size
-        page_content = content[start:start + page_size]
-
-        # Say so when the requested page was out of range, rather than silently
-        # serving a different page than the one asked for.
-        header = f"Page {page}/{total_pages}:"
-        if page != params.page:
-            header = (
-                f"Page {page}/{total_pages} (you asked for page {params.page}, which is out of "
-                f"range — this URL has {total_pages} page(s)):"
-            )
-
-        return ToolOutput(
-            metadata={
-                "url": params.url,
-                "page": page,
-                "requested_page": params.page,
-                "page_clamped": page != params.page,
-                "total_pages": total_pages,
-                "content_length": len(content),
-            },
-            blocks=[TextBlock(text=f"{header}\n\n{page_content}")],
-            reward=0.0,
-            finished=False,
-        )
-
     @terminal
     @tool
     async def submit_answer(self, params: SubmitAnswerParams) -> ToolOutput:
         """Grade the assistant's final message against the expected answer.
 
         Terminal tool: hidden from the agent, which researches with web_search /
-        fetch_url / bash and then writes its answer as an ordinary message. The harness
+        web_fetch / bash and then writes its answer as an ordinary message. The harness
         routes that text here; _grade_answer parses it as JSON, falling back to
         extracting an embedded JSON object and then to LLM grading.
         """
